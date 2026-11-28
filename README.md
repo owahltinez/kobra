@@ -59,8 +59,8 @@ loads and purges. Orca's own multi-filament slicing segfaults in the CLI.
 
 ## 3MF
 
-A `.3mf` (core spec, e.g. from the [toybox](https://owahltinez.github.io/toybox) robot designer) prints each mesh
-object as its own model, named after the object. `--list` shows each object's
+A `.3mf` (core spec, e.g. from the [toybox](https://owahltinez.github.io/toybox) robot designer, or Bambu Studio)
+prints each build object as its own model, named after the object, or `object<id>` if unnamed. `--list` shows each object's
 color and the settings in its Orca `Metadata/model_settings.config`; `--slot-for COLOR=SLOT` maps colors to
 ACE slots, and uncolored objects use `--slot`:
 
@@ -71,8 +71,9 @@ kobra slice robot.3mf --slot-for purple=1 --slot-for gray=2 --upload
 
 Mixed slots print by object as with `--slots`. Every object must carry the
 same Orca settings; they apply like `--set`, which wins over them. The output is named after the 3MF's Title.
-A `.3mf` must be the only model, and components, other units, rotated build
-items and extensions are rejected.
+A `.3mf` must be the only model. Components, including the production
+extension's meshes in other parts, and build transforms are applied; other
+units and extensions are rejected. Bambu's `project_settings.config` is ignored.
 
 ## Profiles
 

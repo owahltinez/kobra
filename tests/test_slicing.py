@@ -131,15 +131,14 @@ def object_settings(*objects):
     return f'<?xml version="1.0" encoding="UTF-8"?><config>{objs}</config>'
 
 
-def model_xml(*objects, meta=META, attrs='unit="millimeter"', rotation=""):
+def model_xml(*objects, meta=META, attrs='unit="millimeter"'):
     """Builds a 3MF model with one build item per object's attributes."""
     objs = "".join(
         f'<object id="{i}" type="model" {a}>{TRIANGLE}</object>'
         for i, a in enumerate(objects, 2)
     )
     items = "".join(
-        f'<item objectid="{i}" transform="{rotation or "1 0 0 0 1 0 0 0 1"}'
-        ' 5 5 0"/>'
+        f'<item objectid="{i}" transform="1 0 0 0 1 0 0 0 1 5 5 0"/>'
         for i in range(2, len(objects) + 2)
     )
     return (
@@ -152,10 +151,12 @@ def model_xml(*objects, meta=META, attrs='unit="millimeter"', rotation=""):
     ).encode()
 
 
-def write_3mf(path, model, settings=None):
+def write_3mf(path, model, settings=None, parts=None):
     with zipfile.ZipFile(path, "w") as package:
         if settings:
             package.writestr("Metadata/model_settings.config", settings)
+        for name, data in (parts or {}).items():
+            package.writestr(name, data)
         package.writestr(
             "_rels/.rels",
             '<Relationships xmlns="http://schemas.openxmlformats.org/package/'
@@ -186,7 +187,53 @@ def test_read_3mf(tmp_path):
     assert struct.unpack_from("<I", stl, 80) == (1,)
     # 80-byte header and count, then the unit normal and the vertices.
     assert struct.unpack_from("<12f", stl, 84) == pytest.approx(
-        (0, -4.5 / 29.25**0.5, 3 / 29.25**0.5, 0, 0, 0, 1.5, 0, 0, 0, 2, 3)
+        (0, -4.5 / 29.25**0.5, 3 / 29.25**0.5, 5, 5, 0, 6.5, 5, 0, 5, 7, 3)
+    )
+
+
+CORE_NS = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
+PRODUCTION_NS = (
+    "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
+)
+
+
+def test_read_3mf_bambu_components_and_rotated_items(tmp_path):
+    mesh = (
+        f'<model unit="millimeter" xmlns="{CORE_NS}"><resources>'
+        f'<object id="1" type="model">{TRIANGLE}</object></resources>'
+        "<build/></model>"
+    )
+    model = (
+        f'<model unit="millimeter" requiredextensions="p" xmlns="{CORE_NS}"'
+        f' xmlns:p="{PRODUCTION_NS}"><resources><object id="2" type="model">'
+        '<components><component p:path="/3D/Objects/object_1.model"'
+        ' objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 1"/>'
+        '<component objectid="3"/></components></object>'
+        f'<object id="3" type="model">{TRIANGLE}</object></resources>'
+        '<build><item objectid="2" transform="0 1 0 -1 0 0 0 0 1 10 20 0"/>'
+        "</build></model>"
+    )
+    settings = (
+        '<config><object id="2"><metadata key="name" value="Körper1"/>'
+        '<metadata face_count="2"/></object></config>'
+    )
+    path = write_3mf(
+        tmp_path / "x.3mf",
+        model,
+        settings,
+        {"3D/Objects/object_1.model": mesh},
+    )
+    title, found, parts = read_3mf(path)
+    assert (title, found) == ("", {})
+    assert [p.name for p in parts] == ["object2"]
+    stl = parts[0].stl
+    assert struct.unpack_from("<I", stl, 80) == (2,)
+    # Component lifts z by 1, then the item turns 90 degrees and moves.
+    assert struct.unpack_from("<9f", stl, 84 + 12) == pytest.approx(
+        (10, 20, 1, 10, 21.5, 1, 8, 20, 4)
+    )
+    assert struct.unpack_from("<9f", stl, 84 + 50 + 12) == pytest.approx(
+        (10, 20, 0, 10, 21.5, 0, 8, 20, 3)
     )
 
 
@@ -216,12 +263,12 @@ def test_read_3mf_rejects_a_non_3mf(tmp_path):
     [
         (model_xml('name="a"', attrs='unit="inch"'), "unit: inch"),
         (
-            model_xml('name="a"', attrs='requiredextensions="p"'),
-            "extensions: p",
+            model_xml('name="a"', attrs='requiredextensions="m"').replace(
+                b"<model ", b'<model xmlns:m="urn:other" '
+            ),
+            "extensions: urn:other",
         ),
-        (model_xml('name="a"', rotation="0 1 0 -1 0 0 0 0 1"), "translated"),
         (model_xml('name="a b"', 'name="a_b"'), "unique"),
-        (model_xml(""), "unique"),
         (model_xml('name="a" pid="7"'), "a: no base material 7/0"),
         (model_xml('name="a" pid="1" pindex="2"'), "no base material 1/2"),
         (
@@ -229,7 +276,14 @@ def test_read_3mf_rejects_a_non_3mf(tmp_path):
                 TRIANGLE.encode(),
                 b'<components><component objectid="2"/></components>',
             ),
-            "a: only mesh objects",
+            "a: components loop",
+        ),
+        (
+            model_xml('name="a"').replace(
+                TRIANGLE.encode(),
+                b'<components><component objectid="9"/></components>',
+            ),
+            "a: no object 9",
         ),
         (
             model_xml('name="a"').replace(b'"model"', b'"support"'),

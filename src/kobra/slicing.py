@@ -20,10 +20,14 @@ PROFILES = pathlib.Path(__file__).parent / "profiles"
 KINDS = ("machine", "process", "filament")
 FILAMENTS = {"pla": "filament.json", "petg": "filament-petg.json"}
 CORE = "{http://schemas.microsoft.com/3dmanufacturing/core/2015/02}"
+# Bambu Studio keeps each mesh in its own part, referenced by p:path.
+PRODUCTION = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
 START_PART = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
 # Orca's per-object settings; objects all carry the same ones from toybox.
 OBJECT_SETTINGS = "Metadata/model_settings.config"
-IDENTITY = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+IDENTITY = "1 0 0 0 1 0 0 0 1 0 0 0"
+
+Vertex = tuple[float, ...]
 
 
 class Part(NamedTuple):
@@ -184,13 +188,10 @@ def parse_slot_for(_ctx, _param, values: tuple[str, ...]) -> dict[str, int]:
     return slots
 
 
-def binary_stl(
-    vertices: list[tuple[float, ...]], triangles: list[tuple[int, ...]]
-) -> bytes:
-    """Packs a mesh as binary STL."""
+def binary_stl(triangles: list[tuple[Vertex, ...]]) -> bytes:
+    """Packs triangles as binary STL."""
     rows = []
-    for tri in triangles:
-        a, b, c = (vertices[i] for i in tri)
+    for a, b, c in triangles:
         u, v = [b[k] - a[k] for k in range(3)], [c[k] - a[k] for k in range(3)]
         n = [
             u[1] * v[2] - u[2] * v[1],
@@ -205,16 +206,85 @@ def binary_stl(
     return b"".join([bytes(80), struct.pack("<I", len(triangles)), *rows])
 
 
-def parse_model(data: bytes) -> tuple[str, list[Part]]:
-    """Returns a 3MF model's title and printed objects."""
+def affine(text: str | None) -> list[float]:
+    """Parses a 3MF transform: a 3x3 matrix for row vectors, then a shift."""
+    values = [float(v) for v in (text or IDENTITY).split()]
+    if len(values) != 12:
+        raise ValueError(f"bad transform: {text}")
+    return values
+
+
+def compose(inner: list[float], outer: list[float]) -> list[float]:
+    """Returns the transform that applies inner, then outer."""
+    return [
+        sum(inner[3 * i + k] * outer[3 * k + j] for k in range(3))
+        + (outer[9 + j] if i == 3 else 0.0)
+        for i in range(4)
+        for j in range(3)
+    ]
+
+
+def transform(m: list[float], v: Vertex) -> Vertex:
+    """Applies a 3MF transform to a vertex."""
+    x, y, z = v
+    return tuple(
+        x * m[j] + y * m[3 + j] + z * m[6 + j] + m[9 + j] for j in range(3)
+    )
+
+
+def object_triangles(
+    name: str,
+    objects,
+    key: tuple[str, str],
+    matrix: list[float],
+    chain: tuple[tuple[str, str], ...] = (),
+) -> list[tuple[Vertex, ...]]:
+    """Returns an object's triangles in build space, components resolved."""
+    if key in chain:
+        raise click.ClickException(f"{name}: components loop")
+    obj = objects(key[0]).get(key[1])
+    if obj is None:
+        raise click.ClickException(f"{name}: no object {key[1]}")
+    mesh = obj.find(f"{CORE}mesh")
+    if mesh is not None:
+        vertices = [
+            transform(matrix, tuple(float(v.attrib[k]) for k in "xyz"))
+            for v in mesh.iterfind(f"{CORE}vertices/{CORE}vertex")
+        ]
+        return [
+            tuple(vertices[int(t.attrib[k])] for k in ("v1", "v2", "v3"))
+            for t in mesh.iterfind(f"{CORE}triangles/{CORE}triangle")
+        ]
+    return [
+        tri
+        for c in obj.iterfind(f"{CORE}components/{CORE}component")
+        for tri in object_triangles(
+            name,
+            objects,
+            (c.get(f"{{{PRODUCTION}}}path", key[0]), c.attrib["objectid"]),
+            compose(affine(c.get("transform")), matrix),
+            (*chain, key),
+        )
+    ]
+
+
+def parse_model(
+    data: bytes, read=None, path: str = ""
+) -> tuple[str, list[Part]]:
+    """Returns a 3MF model's title and objects; `read` loads other parts."""
     root = ET.fromstring(data)
     if root.tag != f"{CORE}model":
         raise click.ClickException(f"not a 3MF core model: {root.tag}")
     if root.get("unit", "millimeter") != "millimeter":
         raise click.ClickException(f"unsupported unit: {root.get('unit')}")
-    if root.get("requiredextensions"):
+    # ElementTree drops prefixes, so map required ones from the raw XML.
+    prefixes = dict(re.findall(r'xmlns:([\w.-]+)="([^"]*)"', data.decode()))
+    required = {
+        prefixes.get(p, p) for p in root.get("requiredextensions", "").split()
+    }
+    if required - {PRODUCTION}:
         raise click.ClickException(
-            f"unsupported extensions: {root.get('requiredextensions')}"
+            f"unsupported extensions: {' '.join(sorted(required - {PRODUCTION}))}"
         )
     title = next(
         (
@@ -230,23 +300,38 @@ def parse_model(data: bytes) -> tuple[str, list[Part]]:
         for group in root.iterfind(f"{resources}basematerials")
         for i, base in enumerate(group.iterfind(f"{CORE}base"))
     }
-    objects = {o.get("id"): o for o in root.iterfind(f"{resources}object")}
+
+    def index(model: ET.Element) -> dict[str | None, ET.Element]:
+        return {o.get("id"): o for o in model.iterfind(f"{resources}object")}
+
+    models = {path: index(root)}
+
+    def objects(part: str) -> dict[str | None, ET.Element]:
+        if part not in models:
+            if read is None:
+                raise click.ClickException(f"no part {part}")
+            models[part] = index(ET.fromstring(read(part.lstrip("/"))))
+        return models[part]
+
     parts = []
     for item in root.iterfind(f"{CORE}build/{CORE}item"):
-        obj = objects[item.attrib["objectid"]]
+        oid = item.attrib["objectid"]
+        obj = objects(path)[oid]
         name = re.sub(r"[^A-Za-z0-9_-]+", "_", obj.get("name", ""))
-        if not name or name in (p.name for p in parts):
+        name = name or f"object{oid}"
+        if name in (p.name for p in parts):
             raise click.ClickException(
                 f"object names must be unique: {obj.get('name')!r}"
             )
-        mesh = obj.find(f"{CORE}mesh")
-        if mesh is None or obj.get("type", "model") != "model":
+        if obj.get("type", "model") != "model":
             raise click.ClickException(
                 f"{name}: only mesh objects of type model"
             )
-        transform = item.get("transform", "1 0 0 0 1 0 0 0 1 0 0 0").split()
-        if [float(v) for v in transform[:9]] != IDENTITY:
-            raise click.ClickException(f"{name}: only translated build items")
+        triangles = object_triangles(
+            name, objects, (path, oid), affine(item.get("transform"))
+        )
+        if not triangles:
+            raise click.ClickException(f"{name}: no mesh")
         color = None, None
         if "pid" in obj.attrib:
             key = obj.attrib["pid"], obj.get("pindex", "0")
@@ -255,15 +340,7 @@ def parse_model(data: bytes) -> tuple[str, list[Part]]:
                     f"{name}: no base material {'/'.join(key)}"
                 )
             color = materials[key]
-        vertices = [
-            tuple(float(v.attrib[k]) for k in "xyz")
-            for v in mesh.iterfind(f"{CORE}vertices/{CORE}vertex")
-        ]
-        triangles = [
-            tuple(int(t.attrib[k]) for k in ("v1", "v2", "v3"))
-            for t in mesh.iterfind(f"{CORE}triangles/{CORE}triangle")
-        ]
-        parts.append(Part(name, *color, binary_stl(vertices, triangles)))
+        parts.append(Part(name, *color, binary_stl(triangles)))
     if not parts:
         raise click.ClickException("no objects to print in the 3MF build")
     return title, parts
@@ -275,7 +352,7 @@ def parse_object_settings(data: bytes) -> dict[str, str]:
         {
             m.get("key", ""): m.get("value", "")
             for m in obj.iterfind("metadata")
-            if m.get("key") not in ("name", "extruder")
+            if m.get("key") not in (None, "name", "extruder")
         }
         for obj in ET.fromstring(data).iterfind("object")
     ]
@@ -296,7 +373,9 @@ def read_3mf(path: pathlib.Path) -> tuple[str, dict[str, str], list[Part]]:
             ]
             if not targets:
                 raise click.ClickException(f"{path}: no 3D model part")
-            title, parts = parse_model(package.read(targets[0].lstrip("/")))
+            title, parts = parse_model(
+                package.read(targets[0].lstrip("/")), package.read, targets[0]
+            )
             settings = (
                 parse_object_settings(package.read(OBJECT_SETTINGS))
                 if OBJECT_SETTINGS in package.namelist()
