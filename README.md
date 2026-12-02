@@ -84,7 +84,7 @@ units and extensions are rejected. Bambu's `project_settings.config` is ignored.
 - `machine_start_gcode` ends with `T[initial_tool]` so the ACE loads a spool
 - `retraction_distances_when_cut` is 18; Orca rejects Anycubic's 0
 - `curr_bed_type` is `High Temp Plate`, so the PLA bed temperature applies
-- PLA adhesion without a brim, since parts near the bed edges lifted: 65 °C bed,
+- PLA adhesion without a brim (`brim_type` is `no_brim`), since parts near the bed edges lifted: 65 °C bed,
   220 °C first layer, fan off for 3 layers and ramped to layer 6 with a 50% floor;
   first layer at 25 mm/s (35 mm/s infill); 5000/3000/6000 mm/s² default, outer wall
   and travel acceleration; 0.6 mm z-hop
